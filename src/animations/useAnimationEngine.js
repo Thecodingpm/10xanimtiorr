@@ -2,6 +2,7 @@ import { useRef, useCallback, useState, useEffect } from 'react';
 import { gsap } from 'gsap';
 import { calcPathLength } from '../canvas/useFabricCanvas';
 import { useHandOverlay } from './useHandOverlay';
+import { buildDrawSchedule, getOrderedDrawablePaths } from './drawSchedule';
 
 // ─────────────────────────────────────────────────────────────
 // MISSING HELPERS
@@ -45,51 +46,7 @@ export const isRealStroke = (stroke, strokeWidth) => {
 // PATH HELPERS
 // ─────────────────────────────────────────────────────────────
 
-/**
- * Collect all leaf drawable objects (paths, rects, circles, lines, etc.)
- * from a Fabric object tree. Returns only leaves with meaningful length.
- *
- * FIX 1: Filter threshold uses _pathLength which is pre-calculated at load
- *         time — never calls calcPathLength here (DOM may not be ready).
- * FIX 2: Sort uses the object's center in CANVAS space by walking up the
- *         group hierarchy, not raw obj.top which is relative to group center.
- */
-export const getDrawablePaths = (fabricObj) => {
-  const all = [];
-  const collect = (obj) => {
-    if (obj.type === 'group' || obj._objects) {
-      obj._objects.forEach(collect);
-    } else if (obj.path || ['line', 'rect', 'circle', 'polygon', 'polyline', 'ellipse'].includes(obj.type)) {
-      all.push(obj);
-    }
-  };
-  collect(fabricObj);
-
-  // Use pre-calculated _pathLength — never call calcPathLength here
-  const valid = all.filter(p => (p._pathLength || 0) >= 20);
-  const paths = valid.length > 0 ? valid : all;
-
-  // Sort by canvas-space position: compute absolute center for each leaf
-  // by accumulating parent offsets up to the root group
-  const getCanvasCenter = (obj) => {
-    let x = (obj.left || 0) + (obj.width || 0) / 2;
-    let y = (obj.top || 0) + (obj.height || 0) / 2;
-    let parent = obj.group || obj.__owningGroup;
-    while (parent) {
-      x += parent.left || 0;
-      y += parent.top || 0;
-      parent = parent.group || parent.__owningGroup;
-    }
-    return { x, y };
-  };
-
-  paths.sort((a, b) => {
-    const ca = getCanvasCenter(a), cb = getCanvasCenter(b);
-    if (Math.abs(ca.y - cb.y) > 5) return ca.y - cb.y;
-    return ca.x - cb.x;
-  });
-  return paths;
-};
+export const getDrawablePaths = (fabricObj) => getOrderedDrawablePaths(fabricObj);
 
 export const getNonPaths = (fabricObj) => {
   const items = [];
@@ -102,6 +59,82 @@ export const getNonPaths = (fabricObj) => {
   };
   collect(fabricObj);
   return items;
+};
+
+const isNeutralFill = (fill) => {
+  if (!isRealFill(fill) || typeof fill !== 'string') return false;
+
+  const normalized = fill.toLowerCase().replace(/\s+/g, '');
+  return normalized === '#fff' ||
+    normalized === '#ffffff' ||
+    normalized === 'white' ||
+    normalized === 'rgb(255,255,255)' ||
+    normalized === 'rgba(255,255,255,1)' ||
+    normalized === 'rgba(255,255,255,1.0)';
+};
+
+const TRANSPARENT_FILL = 'rgba(0,0,0,0)';
+
+const buildTextRevealText = (text, visibleCount) => {
+  const source = typeof text === 'string' ? text : `${text ?? ''}`;
+  const clampedCount = Math.max(0, Math.min(source.length, visibleCount));
+  if (clampedCount >= source.length) return source;
+  return source.slice(0, clampedCount) + source.slice(clampedCount).replace(/[^\n]/g, ' ');
+};
+
+const getRestorableText = (obj) => {
+  if (typeof obj?._drawOriginalText === 'string') return obj._drawOriginalText;
+  return typeof obj?.text === 'string' ? obj.text : `${obj?.text ?? ''}`;
+};
+
+const getRestorableFill = (child) => {
+  if (isRealFill(child?._drawOriginalFill)) return child._drawOriginalFill;
+  if (isRealFill(child?._origFill)) return child._origFill;
+  return isRealFill(child?.fill) ? child.fill : null;
+};
+
+const hideFillForDraw = (child) => {
+  const fill = getRestorableFill(child);
+  if (!fill) {
+    child._drawOriginalFill = null;
+    return null;
+  }
+  child._drawOriginalFill = fill;
+  child.set({ fill: TRANSPARENT_FILL });
+  return fill;
+};
+
+const primeSvgDrawState = (obj) => {
+  const paths = getDrawablePaths(obj);
+  obj._noDrawPaths = paths.length === 0;
+
+  paths.forEach((child) => {
+    const len = child._pathLength || 100;
+    const hasStroke = isRealStroke(child.stroke, child.strokeWidth);
+    const fill = getRestorableFill(child);
+    const hasFill = isRealFill(fill);
+
+    if (hasStroke) {
+      child.set({ strokeDashArray: [len, len], strokeDashOffset: len, opacity: 1 });
+      if (hasFill) hideFillForDraw(child);
+    } else if (hasFill) {
+      child._drawOriginalFill = fill;
+      child.set({ opacity: 0 });
+    } else {
+      child._drawOriginalFill = null;
+      child.set({ opacity: 0 });
+    }
+  });
+
+  getNonPaths(obj).forEach((child) => child.set({ opacity: 0 }));
+  return paths;
+};
+
+const primeTextDrawState = (obj) => {
+  const fullText = getRestorableText(obj);
+  obj._drawOriginalText = fullText;
+  obj.set({ text: buildTextRevealText(fullText, 0) });
+  return fullText;
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -121,6 +154,35 @@ export const getNonPaths = (fabricObj) => {
  * @returns {number} time at which all tweens finish (startTime + actual total duration)
  */
 function addDrawTweens(tl, obj, itemType, startTime, duration) {
+  if (itemType === 'text') {
+    const fullText = getRestorableText(obj);
+    if (!fullText.trim()) {
+      tl.fromTo(obj, { opacity: 0 }, { opacity: 1, duration, ease: 'power2.out' }, startTime);
+      return startTime + duration;
+    }
+
+    const revealState = { count: 0 };
+    tl.set(obj, { opacity: 1 }, startTime);
+    tl.to(revealState, {
+      count: fullText.length,
+      duration,
+      ease: 'none',
+      snap: { count: 1 },
+      onStart: () => {
+        obj._drawOriginalText = fullText;
+        obj.set({ text: buildTextRevealText(fullText, 0), opacity: 1 });
+      },
+      onUpdate: () => {
+        obj.set({ text: buildTextRevealText(fullText, revealState.count), opacity: 1 });
+      },
+      onComplete: () => {
+        obj.set({ text: fullText, opacity: 1 });
+        obj._drawOriginalText = null;
+      },
+    }, startTime);
+    return startTime + duration;
+  }
+
   if (itemType === 'svg') {
     const paths = getDrawablePaths(obj);
     if (paths.length === 0 || obj._noDrawPaths) {
@@ -129,59 +191,48 @@ function addDrawTweens(tl, obj, itemType, startTime, duration) {
       return startTime + duration;
     }
 
-    const totalPathLength = paths.reduce((sum, child) => sum + (child._pathLength || 100), 0);
-    let delay = startTime;
+    const schedule = buildDrawSchedule(paths, duration, { startTime });
+    const deferredFillChildren = [];
 
-    paths.forEach((child) => {
+    schedule.segments.forEach(({ path: child, startTime: childStart, duration: childDuration }) => {
       const len = child._pathLength || 100;
       const hasStroke = isRealStroke(child.stroke, child.strokeWidth);
-      const hasFill = isRealFill(child.fill);
-
-      const speedFactor = duration / Math.max(1, totalPathLength);
-      const childDuration = Math.max(0.2, Math.min(len * speedFactor, 2.5));
+      const fill = getRestorableFill(child);
+      const hasFill = isRealFill(fill);
 
       if (hasStroke) {
-        // Ensure dash is set before this tween starts
-        tl.set(child, { strokeDashArray: [len, len], strokeDashOffset: len }, delay);
+        tl.set(child, { strokeDashArray: [len, len], strokeDashOffset: len, opacity: 1 }, childStart);
 
         if (hasFill) {
-          // FIX: Hide fill via opacity on a wrapper proxy, not by mutating fill color.
-          // We use a gsap-tracked property '_fillOpacity' and override _render if needed.
-          // Simplest reliable approach: set fill opacity to 0 via a dedicated CSS var isn't
-          // available in Fabric, so we temporarily set fill to a same-hue transparent version.
-          // INSTEAD: hide fill by keeping opacity on the CHILD at 0 initially for the fill
-          // part, then reveal via a separate opacity channel.
-          // 
-          // Practical Fabric-compatible approach:
-          // Store original fill, hide it, draw stroke, restore fill at 90% through.
-          child._savedFill = child.fill;
-          tl.set(child, { fill: 'rgba(0,0,0,0)' }, delay);
-          tl.to(child, { strokeDashOffset: 0, duration: childDuration, ease: 'power2.inOut' }, delay);
-          // Restore fill after stroke is ~90% done by calling set() — avoids color tweening
-          tl.call(() => {
-            if (child._savedFill != null) {
-              child.set({ fill: child._savedFill });
-              child._savedFill = null;
-            }
-          }, null, delay + childDuration * 0.9);
-        } else {
-          tl.to(child, { strokeDashOffset: 0, duration: childDuration, ease: 'power2.inOut' }, delay);
+          const shouldRestoreFill = !isNeutralFill(fill);
+          child._drawOriginalFill = fill;
+          tl.set(child, { fill: TRANSPARENT_FILL }, childStart);
+          if (shouldRestoreFill) deferredFillChildren.push(child);
         }
-      } else if (hasFill) {
-        // Pure fill — fade in
-        tl.fromTo(child, { opacity: 0 }, { opacity: 1, duration: childDuration, ease: 'power2.inOut' }, delay);
-      }
 
-      delay += childDuration * 0.8 + 0.15;
+        tl.to(child, { strokeDashOffset: 0, duration: childDuration, ease: 'power2.inOut' }, childStart);
+      } else if (hasFill) {
+        tl.fromTo(child, { opacity: 0 }, { opacity: 1, duration: childDuration, ease: 'power2.inOut' }, childStart);
+      }
     });
 
-    // Fade in non-path elements (text, images inside the SVG group)
+    if (deferredFillChildren.length > 0) {
+      tl.call(() => {
+        deferredFillChildren.forEach((child) => {
+          if (child._drawOriginalFill != null) {
+            child.set({ fill: child._drawOriginalFill });
+            child._drawOriginalFill = null;
+          }
+        });
+      }, null, schedule.endTime);
+    }
+
     const nonPaths = getNonPaths(obj);
     if (nonPaths.length > 0) {
       tl.fromTo(nonPaths, { opacity: 0 }, { opacity: 1, duration, ease: 'power2.inOut' }, startTime);
     }
 
-    return delay;
+    return schedule.endTime;
   }
 
   if (itemType === 'shape') {
@@ -242,6 +293,7 @@ export function useAnimationEngine(fabricRef, canvasElRef) {
         visible: obj.visible ?? true,
         left: obj.left, top: obj.top,
         scaleX: obj.scaleX, scaleY: obj.scaleY,
+        text: obj.text,
       };
       // Save every leaf's stroke and fill state
       const leafStates = [];
@@ -274,6 +326,7 @@ export function useAnimationEngine(fabricRef, canvasElRef) {
         opacity: state.opacity, visible: state.visible,
         left: state.left, top: state.top,
         scaleX: state.scaleX, scaleY: state.scaleY,
+        text: state.text,
       });
       if (state.strokeDashArray) {
         obj.set({ strokeDashArray: [...state.strokeDashArray], strokeDashOffset: state.strokeDashOffset });
@@ -289,8 +342,8 @@ export function useAnimationEngine(fabricRef, canvasElRef) {
             strokeDashArray: ls.strokeDashArray ? [...ls.strokeDashArray] : null,
             strokeDashOffset: ls.strokeDashOffset,
           });
-          // Clean up any saved fill refs left by addDrawTweens
-          ls.ref._savedFill = null;
+          ls.ref._drawOriginalFill = null;
+          ls.ref._drawOriginalText = null;
         });
       }
       // Mark dirty so Fabric re-renders the cached texture
@@ -371,17 +424,10 @@ export function useAnimationEngine(fabricRef, canvasElRef) {
           obj.set({ strokeDashArray: [len, len], strokeDashOffset: len });
         }
         if (item.type === 'svg') {
-          const paths = getDrawablePaths(obj);
-          obj._noDrawPaths = paths.length === 0;
-          paths.forEach(child => {
-            const len = child._pathLength || 100;
-            if (isRealStroke(child.stroke, child.strokeWidth)) {
-              child.set({ strokeDashArray: [len, len], strokeDashOffset: len, opacity: 1 });
-            } else if (isRealFill(child.fill)) {
-              child.set({ opacity: 0 });
-            }
-          });
-          getNonPaths(obj).forEach(child => child.set({ opacity: 0 }));
+          primeSvgDrawState(obj);
+        }
+        if (item.type === 'text') {
+          primeTextDrawState(obj);
         }
       }
     });
@@ -424,7 +470,7 @@ export function useAnimationEngine(fabricRef, canvasElRef) {
       const ease = 'power3.inOut';
 
       // ── ENTRY ──
-      tl.set(obj, { opacity: anim === 'draw' && (item.type === 'shape' || item.type === 'svg') ? 1 : 0 }, st);
+      tl.set(obj, { opacity: anim === 'draw' && (item.type === 'shape' || item.type === 'svg' || item.type === 'text') ? 1 : 0 }, st);
 
       switch (anim) {
         case 'draw':
@@ -483,7 +529,7 @@ export function useAnimationEngine(fabricRef, canvasElRef) {
     timelineRef.current = tl;
     setCurrentTime(0);
     setIsPlaying(false);
-  }, [fabricRef, findObj, restoreOriginalStates, saveOriginalStates]);
+  }, [fabricRef, findObj, hand, restoreOriginalStates, saveOriginalStates]);
 
   // ── Controls ─────────────────────────────────────────────
 
@@ -537,7 +583,6 @@ export function useAnimationEngine(fabricRef, canvasElRef) {
     };
     const ease = 'power3.inOut';
 
-    const animatingIds = new Set([animId]);
     const tl = gsap.timeline({
       onUpdate: () => {
         obj.dirty = true;
@@ -558,18 +603,13 @@ export function useAnimationEngine(fabricRef, canvasElRef) {
     obj.set({ opacity: 0, visible: true });
 
     if (config.enter.type === 'draw') {
-      const paths = getDrawablePaths(obj);
-      if (paths.length > 0) {
+      const paths = obj.animType === 'svg'
+        ? primeSvgDrawState(obj)
+        : obj.animType === 'text'
+          ? (primeTextDrawState(obj), [])
+          : getDrawablePaths(obj);
+      if (obj.animType === 'text' || paths.length > 0) {
         obj.set({ opacity: 1 });
-        paths.forEach(child => {
-          const len = child._pathLength || 100;
-          if (isRealStroke(child.stroke, child.strokeWidth)) {
-            child.set({ strokeDashArray: [len, len], strokeDashOffset: len, opacity: 1 });
-          } else if (isRealFill(child.fill)) {
-            child.set({ opacity: 0 });
-          }
-        });
-        getNonPaths(obj).forEach(c => c.set({ opacity: 0 }));
       }
       addDrawTweens(tl, obj, obj.animType || 'svg', t, enterDur);
     } else {
@@ -606,7 +646,7 @@ export function useAnimationEngine(fabricRef, canvasElRef) {
 
     tl.play();
     return tl;
-  }, [fabricRef, findObj]);
+  }, [fabricRef, findObj, hand]);
 
   useEffect(() => { return () => { timelineRef.current?.kill(); }; }, []);
 

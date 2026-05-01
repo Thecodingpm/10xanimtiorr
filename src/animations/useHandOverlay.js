@@ -1,5 +1,7 @@
 import { useRef, useCallback, useEffect } from 'react';
+import * as fabric from 'fabric';
 import handImage from '../assets/hand1.png';
+import { buildDrawSchedule, getOrderedDrawablePaths } from './drawSchedule';
 
 /**
  * useHandOverlay
@@ -30,18 +32,21 @@ import handImage from '../assets/hand1.png';
 // ── Calibration ──────────────────────────────────────────────────────────────
 // Fraction of hand image dimensions where the pen tip sits.
 // e.g. 0.15 means 15% from the left edge of hand1.png
-const PEN_TIP_X_FRAC = 0.15;   // ← tune this
-const PEN_TIP_Y_FRAC = 0.08;   // ← tune this
+const PEN_TIP_X_FRAC = 0.04;
+const PEN_TIP_Y_FRAC = 0.93;
 
 // Scale of the hand image relative to the canvas width
-const HAND_SCALE = 0.22;        // hand renders at 22% of canvas width
+const HAND_SCALE = 0.14;
 
-// How many px ahead of the actual tip the image rotates toward (smoothing)
+// Keep the hand at a natural writing slant instead of rotating to every path
+const BASE_HAND_ANGLE = 1.24;
+const WRITING_SWING_AMPLITUDE = 0.05;
+const WRITING_SWING_CYCLES = 6;
 const ANGLE_LOOKAHEAD = 8;      // px
 
 // ─────────────────────────────────────────────────────────────────────────────
 
-export function useHandOverlay(fabricRef, canvasElRef) {
+export function useHandOverlay(_fabricRef, canvasElRef) {
   const overlayCanvasRef = useRef(null);
   const overlayCtxRef    = useRef(null);
   const handImgRef       = useRef(null);
@@ -108,9 +113,9 @@ export function useHandOverlay(fabricRef, canvasElRef) {
    * Draw the hand image so the pen tip lands at (tipX, tipY) on the overlay.
    * @param {number} tipX  canvas-space X of pen tip
    * @param {number} tipY  canvas-space Y of pen tip
-   * @param {number} angle rotation in radians (direction of stroke)
+   * @param {number} motionPhase 0-1 progress used for a subtle writing wobble
    */
-  const drawHand = useCallback((tipX, tipY, angle = 0) => {
+  const drawHand = useCallback((tipX, tipY, motionPhase = 0) => {
     const ctx = overlayCtxRef.current;
     const img = handImgRef.current;
     if (!ctx || !img || !handLoadedRef.current) return;
@@ -122,11 +127,13 @@ export function useHandOverlay(fabricRef, canvasElRef) {
     // Pixel offset of pen tip within the (scaled) hand image
     const tipOffsetX = handW * PEN_TIP_X_FRAC;
     const tipOffsetY = handH * PEN_TIP_Y_FRAC;
+    const writingAngle = BASE_HAND_ANGLE
+      + Math.sin(motionPhase * Math.PI * WRITING_SWING_CYCLES) * WRITING_SWING_AMPLITUDE;
 
     ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
     ctx.save();
     ctx.translate(tipX, tipY);
-    ctx.rotate(angle);
+    ctx.rotate(writingAngle);
     ctx.drawImage(img, -tipOffsetX, -tipOffsetY, handW, handH);
     ctx.restore();
     visibleRef.current = true;
@@ -145,11 +152,47 @@ export function useHandOverlay(fabricRef, canvasElRef) {
    * Given a Fabric child object and a 0-1 progress value, return the
    * canvas-space {x, y, angle} of that point along the object's stroke.
    *
-   * All coordinates are converted from LOCAL element space → canvas space
-   * using the parent group's transform (left, top, scaleX, scaleY).
+   * All coordinates are converted from LOCAL element space → screen space
+   * using Fabric's full transform matrix, including group nesting.
    */
-  const samplePoint = useCallback((child, progress, groupLeft, groupTop, groupScaleX, groupScaleY) => {
+  const samplePoint = useCallback((child, progress) => {
     const clampedT = Math.max(0, Math.min(1, progress));
+    const viewportTransform = child.canvas?.viewportTransform;
+    const objectMatrix = child.calcTransformMatrix();
+    const finalMatrix = viewportTransform
+      ? fabric.util.multiplyTransformMatrices(viewportTransform, objectMatrix)
+      : objectMatrix;
+    const transformPoint = (x, y) => new fabric.Point(x, y).transform(finalMatrix);
+
+    if (child.type === 'textbox' || child.type === 'text' || child.type === 'i-text') {
+      const fullText = typeof child._drawOriginalText === 'string'
+        ? child._drawOriginalText
+        : typeof child.text === 'string'
+          ? child.text
+          : '';
+
+      if (!fullText.length) return null;
+
+      const cursorIndex = Math.max(0, Math.min(fullText.length, Math.round(fullText.length * clampedT)));
+      const location = typeof child.get2DCursorLocation === 'function'
+        ? child.get2DCursorLocation(cursorIndex)
+        : { lineIndex: 0, charIndex: cursorIndex };
+
+      if (typeof child.initDimensions === 'function') child.initDimensions();
+
+      const cursorOffsets = typeof child._getCursorBoundariesOffsets === 'function'
+        ? child._getCursorBoundariesOffsets(cursorIndex, true)
+        : { left: 0, top: 0 };
+      const lineHeight = typeof child.getHeightOfLine === 'function'
+        ? child.getHeightOfLine(location.lineIndex)
+        : (child.fontSize || 32) * (child.lineHeight || 1.16);
+
+      const point = transformPoint(
+        cursorOffsets.left,
+        cursorOffsets.top + lineHeight * 0.82,
+      );
+      return { x: point.x, y: point.y, angle: 0 };
+    }
 
     // ── SVG path ──
     if (child.path) {
@@ -163,30 +206,25 @@ export function useHandOverlay(fabricRef, canvasElRef) {
         svg.appendChild(p);
         document.body.appendChild(svg);
         const totalLen = p.getTotalLength();
-        const pt       = p.getPointAtLength(clampedT * totalLen);
+        const pt = p.getPointAtLength(clampedT * totalLen);
         let ahead      = null;
         if (clampedT < 0.98) ahead = p.getPointAtLength(Math.min((clampedT + ANGLE_LOOKAHEAD / totalLen), 1) * totalLen);
         document.body.removeChild(svg);
 
-        // child local → group local (child.left/top are relative to group center)
-        const fabric = fabricRef.current;
-        const groupW = fabric?.getObjects().find(o => o._objects?.includes(child))?.width || 0;
-        const groupH = fabric?.getObjects().find(o => o._objects?.includes(child))?.height || 0;
-
-        // Fabric stores child positions relative to group center
-        const localX = pt.x + (child.left || 0) - groupW / 2 + (child.pathOffset?.x || 0);
-        const localY = pt.y + (child.top  || 0) - groupH / 2 + (child.pathOffset?.y || 0);
-
-        const canvasX = groupLeft + localX * groupScaleX;
-        const canvasY = groupTop  + localY * groupScaleY;
+        const localPoint = transformPoint(
+          pt.x - (child.pathOffset?.x || 0),
+          pt.y - (child.pathOffset?.y || 0),
+        );
 
         let angle = 0;
         if (ahead) {
-          const aX = groupLeft + (ahead.x + (child.left || 0) - groupW / 2 + (child.pathOffset?.x || 0)) * groupScaleX;
-          const aY = groupTop  + (ahead.y + (child.top  || 0) - groupH / 2 + (child.pathOffset?.y || 0)) * groupScaleY;
-          angle = Math.atan2(aY - canvasY, aX - canvasX);
+          const aheadPoint = transformPoint(
+            ahead.x - (child.pathOffset?.x || 0),
+            ahead.y - (child.pathOffset?.y || 0),
+          );
+          angle = Math.atan2(aheadPoint.y - localPoint.y, aheadPoint.x - localPoint.x);
         }
-        return { x: canvasX, y: canvasY, angle };
+        return { x: localPoint.x, y: localPoint.y, angle };
       } catch {
         return null;
       }
@@ -194,41 +232,82 @@ export function useHandOverlay(fabricRef, canvasElRef) {
 
     // ── Line ──
     if (child.type === 'line') {
-      const x1 = (child.x1 || 0), y1 = (child.y1 || 0);
-      const x2 = (child.x2 || 0), y2 = (child.y2 || 0);
+      const { x1, y1, x2, y2 } = child.calcLinePoints ? child.calcLinePoints() : child;
       const lx = x1 + (x2 - x1) * clampedT;
       const ly = y1 + (y2 - y1) * clampedT;
+      const point = transformPoint(lx, ly);
+      const ahead = transformPoint(
+        x1 + (x2 - x1) * Math.min(clampedT + 0.02, 1),
+        y1 + (y2 - y1) * Math.min(clampedT + 0.02, 1),
+      );
       return {
-        x: groupLeft + lx * groupScaleX,
-        y: groupTop  + ly * groupScaleY,
-        angle: Math.atan2((y2 - y1) * groupScaleY, (x2 - x1) * groupScaleX),
+        x: point.x,
+        y: point.y,
+        angle: Math.atan2(ahead.y - point.y, ahead.x - point.x),
       };
     }
 
     // ── Rect (perimeter walk) ──
     if (child.type === 'rect') {
       const w = child.width || 100, h = child.height || 100;
-      const cx = (child.left || 0), cy = (child.top || 0);
       const perimeter = 2 * (w + h);
       const dist = clampedT * perimeter;
-      let lx, ly, angle;
-      if (dist < w)            { lx = cx + dist;         ly = cy;         angle = 0; }
-      else if (dist < w + h)   { lx = cx + w;            ly = cy + dist - w; angle = Math.PI / 2; }
-      else if (dist < 2 * w + h) { lx = cx + w - (dist - w - h); ly = cy + h; angle = Math.PI; }
-      else                     { lx = cx;                ly = cy + h - (dist - 2 * w - h); angle = -Math.PI / 2; }
-      return { x: groupLeft + lx * groupScaleX, y: groupTop + ly * groupScaleY, angle };
+      let lx; let ly; let angle;
+      if (dist < w) {
+        lx = -w / 2 + dist;
+        ly = -h / 2;
+        angle = 0;
+      } else if (dist < w + h) {
+        lx = w / 2;
+        ly = -h / 2 + (dist - w);
+        angle = Math.PI / 2;
+      } else if (dist < 2 * w + h) {
+        lx = w / 2 - (dist - w - h);
+        ly = h / 2;
+        angle = Math.PI;
+      } else {
+        lx = -w / 2;
+        ly = h / 2 - (dist - 2 * w - h);
+        angle = -Math.PI / 2;
+      }
+      const point = transformPoint(lx, ly);
+      const ahead = transformPoint(
+        lx + Math.cos(angle) * ANGLE_LOOKAHEAD,
+        ly + Math.sin(angle) * ANGLE_LOOKAHEAD,
+      );
+      return { x: point.x, y: point.y, angle: Math.atan2(ahead.y - point.y, ahead.x - point.x) };
     }
 
     // ── Circle ──
     if (child.type === 'circle') {
       const r  = child.radius || 50;
-      const cx = (child.left || 0) + r;
-      const cy = (child.top  || 0) + r;
       const a  = clampedT * 2 * Math.PI - Math.PI / 2;
+      const point = transformPoint(r * Math.cos(a), r * Math.sin(a));
+      const ahead = transformPoint(
+        r * Math.cos(a + 0.02),
+        r * Math.sin(a + 0.02),
+      );
       return {
-        x: groupLeft + (cx + r * Math.cos(a)) * groupScaleX,
-        y: groupTop  + (cy + r * Math.sin(a)) * groupScaleY,
-        angle: a + Math.PI / 2,
+        x: point.x,
+        y: point.y,
+        angle: Math.atan2(ahead.y - point.y, ahead.x - point.x),
+      };
+    }
+
+    // ── Ellipse ──
+    if (child.type === 'ellipse') {
+      const rx = child.rx || 50;
+      const ry = child.ry || 30;
+      const a = clampedT * 2 * Math.PI - Math.PI / 2;
+      const point = transformPoint(rx * Math.cos(a), ry * Math.sin(a));
+      const ahead = transformPoint(
+        rx * Math.cos(a + 0.02),
+        ry * Math.sin(a + 0.02),
+      );
+      return {
+        x: point.x,
+        y: point.y,
+        angle: Math.atan2(ahead.y - point.y, ahead.x - point.x),
       };
     }
 
@@ -247,17 +326,21 @@ export function useHandOverlay(fabricRef, canvasElRef) {
       for (let i = 0; i < segs.length; i++) {
         if (remaining <= segs[i] || i === segs.length - 1) {
           const t2 = segs[i] > 0 ? remaining / segs[i] : 0;
-          const lx = pts[i].x + (pts[i + 1].x - pts[i].x) * t2;
-          const ly = pts[i].y + (pts[i + 1].y - pts[i].y) * t2;
-          const angle = Math.atan2(pts[i + 1].y - pts[i].y, pts[i + 1].x - pts[i].x);
-          return { x: groupLeft + lx * groupScaleX, y: groupTop + ly * groupScaleY, angle };
+          const lx = pts[i].x + (pts[i + 1].x - pts[i].x) * t2 - (child.pathOffset?.x || 0);
+          const ly = pts[i].y + (pts[i + 1].y - pts[i].y) * t2 - (child.pathOffset?.y || 0);
+          const point = transformPoint(lx, ly);
+          const ahead = transformPoint(
+            pts[i + 1].x - (child.pathOffset?.x || 0),
+            pts[i + 1].y - (child.pathOffset?.y || 0),
+          );
+          return { x: point.x, y: point.y, angle: Math.atan2(ahead.y - point.y, ahead.x - point.x) };
         }
         remaining -= segs[i];
       }
     }
 
     return null;
-  }, [fabricRef]);
+  }, []);
 
   // ── Attach to a GSAP timeline ──────────────────────────────────────────
 
@@ -279,41 +362,19 @@ export function useHandOverlay(fabricRef, canvasElRef) {
       const obj = findObj(item.id);
       if (!obj) return null;
 
-      const groupLeft   = obj.left   || 0;
-      const groupTop    = obj.top    || 0;
-      const groupScaleX = obj.scaleX || 1;
-      const groupScaleY = obj.scaleY || 1;
-
       let paths = [];
       if (item.type === 'svg') {
-        const collect = (o) => {
-          if (o.type === 'group' || o._objects) { o._objects.forEach(collect); }
-          else if (o.path || ['line','rect','circle','polygon','polyline','ellipse'].includes(o.type)) paths.push(o);
-        };
-        collect(obj);
-        paths = paths.filter(p => (p._pathLength || 0) >= 20);
+        paths = getOrderedDrawablePaths(obj);
+      } else if (item.type === 'text') {
+        paths = [obj];
       } else if (item.type === 'shape' && obj._objects) {
         paths = [obj._objects[0]]; 
       } else if (item.type === 'shape') {
         paths = [obj];
       }
 
-      const lengths = paths.map(p => p._pathLength || 100);
-      const totalLength = lengths.reduce((s, l) => s + l, 0) || 1;
-
-      const speedFactor = item.duration / Math.max(1, totalLength);
-      const durations = lengths.map(l => Math.max(0.2, Math.min(l * speedFactor, 2.5)));
-      const overlapFactor = 0.8;
-      const gap = 0.15;
-
-      const pathStarts = [];
-      let t = item.absStart ?? item.startTime;
-      durations.forEach((dur, i) => {
-        pathStarts.push(t);
-        t += dur * overlapFactor + gap;
-      });
-
-      const meta = { obj, paths, lengths, durations, pathStarts, totalLength, groupLeft, groupTop, groupScaleX, groupScaleY };
+      const schedule = buildDrawSchedule(paths, item.duration, { startTime: item.absStart ?? item.startTime });
+      const meta = { obj, segments: schedule.segments };
       itemMeta.set(item.id, meta);
       return meta;
     };
@@ -330,21 +391,15 @@ export function useHandOverlay(fabricRef, canvasElRef) {
         if (now < itemStart || now > itemEnd) continue;
 
         const meta = getItemMeta(item);
-        if (!meta || !meta.paths.length) continue;
+        if (!meta || !meta.segments.length) continue;
 
-        for (let i = 0; i < meta.paths.length; i++) {
-          const pStart = meta.pathStarts[i];
-          const pEnd   = pStart + meta.durations[i];
-          if (now < pStart || now > pEnd) continue;
+        for (const segment of meta.segments) {
+          if (now < segment.startTime || now > segment.endTime) continue;
 
-          const progress = meta.durations[i] > 0 ? (now - pStart) / meta.durations[i] : 0;
-          const pt = samplePoint(
-            meta.paths[i], progress,
-            meta.groupLeft, meta.groupTop,
-            meta.groupScaleX, meta.groupScaleY
-          );
+          const progress = segment.duration > 0 ? (now - segment.startTime) / segment.duration : 0;
+          const pt = samplePoint(segment.path, progress);
           if (pt) {
-            drawHand(pt.x, pt.y, pt.angle);
+            drawHand(pt.x, pt.y, progress);
             found = true;
           }
           break;
@@ -355,10 +410,10 @@ export function useHandOverlay(fabricRef, canvasElRef) {
       if (!found) clearHand();
     });
 
+    const originalOnComplete = tl.eventCallback('onComplete');
     tl.eventCallback('onComplete', () => {
       clearHand();
-      const orig = tl.eventCallback('onComplete');
-      if (orig && orig !== clearHand) orig();
+      if (originalOnComplete) originalOnComplete();
     });
   }, [drawHand, clearHand, samplePoint]);
 
@@ -366,29 +421,10 @@ export function useHandOverlay(fabricRef, canvasElRef) {
   const attachToObjectTimeline = useCallback((tl, obj, config) => {
     if (!tl || !obj) return;
 
-    const groupLeft   = obj.left   || 0;
-    const groupTop    = obj.top    || 0;
-    const groupScaleX = obj.scaleX || 1;
-    const groupScaleY = obj.scaleY || 1;
-
-    const paths = [];
-    const collect = (o) => {
-      if (o.type === 'group' || o._objects) { o._objects.forEach(collect); }
-      else if (o.path || ['line','rect','circle','polygon','polyline','ellipse'].includes(o.type)) paths.push(o);
-    };
-    collect(obj);
-    const validPaths = paths.filter(p => (p._pathLength || 0) >= 20);
-    const activePaths = validPaths.length > 0 ? validPaths : paths;
+    const activePaths = obj.animType === 'text' ? [obj] : getOrderedDrawablePaths(obj);
 
     const enterDur = (config?.enter?.duration || 2000) / 1000;
-    const lengths  = activePaths.map(p => p._pathLength || 100);
-    const totalLength = lengths.reduce((s, l) => s + l, 0) || 1;
-    const speedFactor = enterDur / Math.max(1, totalLength);
-    const durations   = lengths.map(l => Math.max(0.2, Math.min(l * speedFactor, 2.5)));
-    const overlapFactor = 0.8, gap = 0.15;
-    const pathStarts = [];
-    let t = 0;
-    durations.forEach((dur) => { pathStarts.push(t); t += dur * overlapFactor + gap; });
+    const schedule = buildDrawSchedule(activePaths, enterDur);
 
     const originalOnUpdate = tl.eventCallback('onUpdate');
     tl.eventCallback('onUpdate', () => {
@@ -396,21 +432,24 @@ export function useHandOverlay(fabricRef, canvasElRef) {
       const now = tl.time();
       if (now > enterDur) { clearHand(); return; }
       let found = false;
-      for (let i = 0; i < activePaths.length; i++) {
-        const pStart = pathStarts[i], pEnd = pStart + durations[i];
-        if (now < pStart || now > pEnd) continue;
-        const progress = durations[i] > 0 ? (now - pStart) / durations[i] : 0;
-        const pt = samplePoint(activePaths[i], progress, groupLeft, groupTop, groupScaleX, groupScaleY);
-        if (pt) { drawHand(pt.x, pt.y, pt.angle); found = true; }
+      for (const segment of schedule.segments) {
+        if (now < segment.startTime || now > segment.endTime) continue;
+        const progress = segment.duration > 0 ? (now - segment.startTime) / segment.duration : 0;
+        const pt = samplePoint(segment.path, progress);
+        if (pt) { drawHand(pt.x, pt.y, progress); found = true; }
         break;
       }
       if (!found) clearHand();
     });
 
-    tl.eventCallback('onComplete', () => clearHand());
+    const originalOnComplete = tl.eventCallback('onComplete');
+    tl.eventCallback('onComplete', () => {
+      clearHand();
+      if (originalOnComplete) originalOnComplete();
+    });
   }, [drawHand, clearHand, samplePoint]);
 
-  const showHand = useCallback((x, y, angle) => drawHand(x, y, angle), [drawHand]);
+  const showHand = useCallback((x, y, motionPhase) => drawHand(x, y, motionPhase), [drawHand]);
   const hideHand = useCallback(() => clearHand(), [clearHand]);
 
   return {

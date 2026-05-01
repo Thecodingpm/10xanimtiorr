@@ -3,6 +3,7 @@ import { MonitorPlay, Download, Play, Pause, RotateCcw, MousePointer2, Settings2
 import useHistory from './hooks/useHistory';
 import { useFabricCanvas } from './canvas/useFabricCanvas';
 import { useAnimationEngine } from './animations/useAnimationEngine';
+import { estimateDrawDurationForObject } from './animations/drawSchedule';
 import { useExport } from './export/useExport';
 import Header from './ui/Header';
 import LeftPanel from './ui/LeftPanel';
@@ -263,7 +264,9 @@ export default function App() {
     
     commit([...items, {
       id, type: 'svg', name: 'SVG Image', sceneId: activeSceneId,
-      startTime: nextStart(), duration: 3, animation: 'draw',
+      startTime: nextStart(),
+      duration: Number((estimateDrawDurationForObject(canvas.getObject(id)) || 3).toFixed(2)),
+      animation: 'draw',
     }]);
     setTool('select');
   }, [canvas, items, commit, nextStart, returnToEditMode, activeSceneId]);
